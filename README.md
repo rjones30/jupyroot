@@ -554,8 +554,10 @@ ssh for each fill_histograms call, and stopped when it ends. No return value.
  3. nat_hosts - {host: public_ip} for hosts behind NAT, which receive the
             traffic for their public address with the destination rewritten
             to another address of theirs; their workers listen on all
-            addresses and advertise public_ip, which takes a fixed port per
-            worker: workers on nat_ports[0] + i, their nannies on nat_ports[1] + i.
+            addresses and advertise public_ip, which takes a port fixed before
+            the worker starts: the workers get the first free ports from
+            nat_ports[0] up, their nannies from nat_ports[1] up (100 each), so
+            that several clusters can share a host.
             (Their nannies still advertise the host's own address, so restarts
             requested through the scheduler do not reach them; a nanny restarts
             a crashed worker by itself.)
@@ -607,7 +609,8 @@ each, sums the dicts of histograms they return on the cluster
 fill_histograms; available for other computations of the same kind.
 With private=True the computation gets a cluster of its own, even with
 keep_alive, which is stopped when it ends (used for hddm_reader, whose
-module must not share a process with ROOT's xrootd client).
+module must not share a process with ROOT's xrootd client). A computation
+that fails or is interrupted stops its cluster, also with keep_alive.
 
 <a id="jupyroot.sshdask.sshdask.timing_summary"></a>
 

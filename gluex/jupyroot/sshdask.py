@@ -19,7 +19,8 @@
 #           their caching of the filled histograms in a ROOT file.
 #
 # author: richard.t.jones at uconn.edu (written with Claude)
-# version: november 28, 2026
+# version: november 28, 2026 (1.1.1: ROOT thread safety in the workers, interrupted fills
+#          stop their cluster, free ports on hosts behind NAT)
 # notes: See "pydoc gluex.jupyroot.sshdask" for details of the API.
 #        Tested with dask/distributed 2024.8.0, asyncssh 2.13.2, ROOT 6.40, python 3.9.
 #        The workers need python, ROOT, dask, distributed and cloudpickle, but not this
@@ -32,6 +33,7 @@ import IPython.display
 from dask.distributed import SpecCluster, Client, as_completed
 from distributed.deploy.ssh import Worker as SSHWorker
 from distributed.deploy.spec import ProcessInterface
+from distributed.diagnostics.plugin import WorkerPlugin
 
 import os
 import re
@@ -44,6 +46,7 @@ import atexit
 import asyncio
 import logging
 import resource
+import shlex
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
@@ -198,8 +201,10 @@ class sshdask:
        3. nat_hosts - {host: public_ip} for hosts behind NAT, which receive the
                   traffic for their public address with the destination rewritten
                   to another address of theirs; their workers listen on all
-                  addresses and advertise public_ip, which takes a fixed port per
-                  worker: workers on nat_ports[0] + i, their nannies on nat_ports[1] + i.
+                  addresses and advertise public_ip, which takes a port fixed before
+                  the worker starts: the workers get the first free ports from
+                  nat_ports[0] up, their nannies from nat_ports[1] up (100 each), so
+                  that several clusters can share a host.
                   (Their nannies still advertise the host's own address, so restarts
                   requested through the scheduler do not reach them; a nanny restarts
                   a crashed worker by itself.)
@@ -289,7 +294,8 @@ class sshdask:
       fill_histograms; available for other computations of the same kind.
       With private=True the computation gets a cluster of its own, even with
       keep_alive, which is stopped when it ends (used for hddm_reader, whose
-      module must not share a process with ROOT's xrootd client).
+      module must not share a process with ROOT's xrootd client). A computation
+      that fails or is interrupted stops its cluster, also with keep_alive.
       """
       cfg = self.cluster_config
       t0 = time.time()
@@ -301,6 +307,7 @@ class sshdask:
          cluster, client = _start_ssh_cluster(cfg)
          if cfg['keep_alive'] and not private:
             _running_clusters[key] = (cluster, client)
+      failed = True
       try:
          t1 = self.t_submit = time.time()
          if t1 - t0 > 1:
@@ -332,9 +339,14 @@ class sshdask:
          del leaves
          total = batch[0].result() if batch else {}
          self.events = [msg for _, msg in client.get_events("sshdask_task") if msg["start"] >= t1 - 1]
+         failed = False
          return total
       finally:
-         if private or key not in _running_clusters:
+         # a failed or interrupted fill (KeyboardInterrupt) leaves tasks running on the workers:
+         # stop its cluster, also with keep_alive, so that nothing is left running on the hosts
+         if failed and _running_clusters.get(key) == (cluster, client):
+            del _running_clusters[key]
+         if private or failed or key not in _running_clusters:
             _stop(cluster, client)
 
    def timing_summary(self, nslowest=5):
@@ -612,7 +624,7 @@ def _fill_task(histosets, reader, kwargs):
    """
    def task(chunk):
       import ROOT
-      _no_crash_handler(ROOT)
+      _root_in_worker(ROOT)
       ROOT.TH1.AddDirectory(False)
       sets = [(initfunc(), fillfunc) for initfunc, fillfunc in histosets.values()]
       records = reader(chunk) if reader else [chunk]
@@ -650,18 +662,39 @@ def _merge_task():
    """
    def merge(*parts):
       import ROOT
-      _no_crash_handler(ROOT)
+      _root_in_worker(ROOT)
       return merge_histos(*parts)
    return merge
 
 
-def _no_crash_handler(ROOT):
+def _root_in_worker(ROOT):
    """
-   Restores the default signal handling in a worker: a crashing worker then dies
-   at once, so that its nanny restarts it and dask resubmits its task, instead of
-   hanging in ROOT's crash handler while it runs gdb for a stack trace.
+   Prepares ROOT in a worker process:
+    - enables ROOT's thread safety: a worker runs its task in one thread while
+      other threads of the process deserialize and serialize the histograms it
+      receives and returns through ROOT; without the lock, ROOT's interpreter is
+      corrupted by the concurrent use, and the workers crash or report garbled
+      C++ headers;
+    - restores the default signal handling: a crashing worker then dies at once,
+      so that its nanny restarts it and dask resubmits its task, instead of
+      hanging in ROOT's crash handler while it runs gdb for a stack trace.
+   Called by the worker plugin when a worker starts, and again by every task.
    """
+   ROOT.EnableThreadSafety()
    ROOT.gSystem.ResetSignals()
+
+
+class _ROOTWorkerSetup(WorkerPlugin):
+   """
+   Worker plugin that calls _root_in_worker in every worker of the cluster when it
+   starts, before it receives any ROOT object, including workers restarted later.
+   """
+   name = "sshdask-root"
+
+   def setup(self, worker):
+      import ROOT
+      _root_in_worker(ROOT)
+      worker.sshdask_root_ready = True
 
 
 def _timed_task(func, start_spread, retry_delay=10):
@@ -744,6 +777,7 @@ def _start_ssh_cluster(cfg):
    cluster = SpecCluster(workers, scheduler, name="sshdask")
    cluster.sshdask_log = _drain_ssh_output(cluster, cfg['logfile'])
    client = Client(cluster)
+   client.register_plugin(_ROOTWorkerSetup())
    client.wait_for_workers(len(hosts) * cfg['workers_per_host'], timeout=600)
    return cluster, client
 
@@ -787,9 +821,9 @@ def _drain_ssh_output(cluster, logfile):
 class _NATSSHWorker(SSHWorker):
    """
    Starts n nanny-supervised dask workers on a host behind NAT over one ssh
-   connection (sshd refuses many simultaneous logins). Nanny i listens on all
-   addresses at ports[1] + i; its worker listens on all addresses at ports[0] + i
-   and advertises public_ip:ports[0] + i. dask's own ssh worker gives every worker
+   connection (sshd refuses many simultaneous logins). The nannies and workers
+   listen on all addresses, at free ports from ports[1] and ports[0] up, and the
+   workers advertise public_ip with their port. dask's own ssh worker gives every worker
    of a connection the same options, so this repeats its start() with options
    per worker.
    """
@@ -801,11 +835,12 @@ class _NATSSHWorker(SSHWorker):
    async def start(self):
       import asyncssh
       self.connection = await asyncssh.connect(self.address, **self.connect_options)
+      worker_ports, nanny_ports = await self.free_ports()
       set_env = 'env DASK_INTERNAL_INHERIT_CONFIG="{}"'.format(dask.config.serialize(dask.config.global_config))
       spec = {i: {"cls": "distributed.Nanny",
-                  "opts": dict(self.kwargs, host="0.0.0.0", port=self.ports[1] + i,
-                               worker_port=self.ports[0] + i,
-                               contact_address=f"tcp://{self.public_ip}:{self.ports[0] + i}")}
+                  "opts": dict(self.kwargs, host="0.0.0.0", port=nanny_ports[i],
+                               worker_port=worker_ports[i],
+                               contact_address=f"tcp://{self.public_ip}:{worker_ports[i]}")}
               for i in range(self.n_workers)}
       cmd = " ".join([set_env, self.remote_python, "-m", "distributed.cli.dask_spec", self.scheduler,
                       "--spec", "'%s'" % json.dumps(spec)])
@@ -818,3 +853,29 @@ class _NATSSHWorker(SSHWorker):
          if "worker at" in line:
             started += 1
       await ProcessInterface.start(self)
+
+   async def free_ports(self, span=100):
+      """
+      The first n_workers ports from ports[0] up and from ports[1] up (span each)
+      that nothing on the host listens on, found on the host itself.
+      """
+      probe = ("import socket\n"
+               "def free(base):\n"
+               "   out = []\n"
+               f"   for p in range(base, base + {span}):\n"
+               "      s = socket.socket()\n"
+               "      try:\n"
+               "         s.bind(('0.0.0.0', p))\n"
+               "         out.append(p)\n"
+               "      except OSError:\n"
+               "         pass\n"
+               "      s.close()\n"
+               "   return out\n"
+               f"print(free({self.ports[0]}))\n"
+               f"print(free({self.ports[1]}))\n")
+      r = await self.connection.run(f"{self.remote_python} -c {shlex.quote(probe)}")
+      free = [json.loads(line) for line in r.stdout.split("\n")[:2]]
+      if r.exit_status != 0 or min(len(f) for f in free) < self.n_workers:
+         raise Exception(f"sshdask: fewer than {self.n_workers} free ports on {self.address} "
+                         f"from {self.ports[0]} and {self.ports[1]} up: {r.stderr.strip()[:200]}")
+      return free[0][:self.n_workers], free[1][:self.n_workers]

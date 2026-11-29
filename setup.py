@@ -2,7 +2,7 @@ from setuptools import setup, find_packages
 
 setup(
     name='gluex.jupyroot',
-    version='1.1.0',
+    version='1.1.1',
     packages=['gluex.jupyroot'],
     install_requires=[
         "dask",
