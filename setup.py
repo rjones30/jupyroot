@@ -2,7 +2,7 @@ from setuptools import setup, find_packages
 
 setup(
     name='gluex.jupyroot',
-    version='1.1.1',
+    version='1.1.2',
     packages=['gluex.jupyroot'],
     install_requires=[
         "dask",
@@ -13,7 +13,8 @@ setup(
         "ipython",
         "gluex.hddm_s",
         "gluex.hddm_r",
-        "asyncssh",
+        "asyncssh>=2.13,<2.22",  # 2.24+ need cryptography>=48, which breaks conda pyopenssl;
+                                 # 2.13.2 and 2.21.1 are tested with sshdask
     ],
     description='Automate common data analysis and visualization tasks using the CERN pyroot library in a jupyter notebook.',
     long_description=open('README.md').read(),

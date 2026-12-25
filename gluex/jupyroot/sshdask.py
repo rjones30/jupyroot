@@ -19,10 +19,11 @@
 #           their caching of the filled histograms in a ROOT file.
 #
 # author: richard.t.jones at uconn.edu (written with Claude)
-# version: november 28, 2026 (1.1.1: ROOT thread safety in the workers, interrupted fills
-#          stop their cluster, free ports on hosts behind NAT)
+# version: december 25, 2026 (1.1.2: asyncssh bounded below 2.22, since 2.24 and later need a
+#          cryptography that breaks pyopenssl in conda; 1.1.1: ROOT thread safety in the workers,
+#          interrupted fills stop their cluster, free ports on hosts behind NAT)
 # notes: See "pydoc gluex.jupyroot.sshdask" for details of the API.
-#        Tested with dask/distributed 2024.8.0, asyncssh 2.13.2, ROOT 6.40, python 3.9.
+#        Tested with dask/distributed 2024.8.0, asyncssh 2.13.2 and 2.21.1, ROOT 6.40, python 3.9.
 #        The workers need python, ROOT, dask, distributed and cloudpickle, but not this
 #        module: its functions are sent to them by value.
 
